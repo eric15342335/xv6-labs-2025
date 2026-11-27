@@ -23,10 +23,41 @@ struct {
   struct run *freelist;
 } kmem;
 
+// COW: how many users each physical page has (kalloc() gives the
+// first one; each extra page table sharing it after fork adds one).
+// One counter per physical page between KERNBASE and PHYSTOP.
+#define PA2IDX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE)
+
+struct {
+  struct spinlock lock;
+  int count[(PHYSTOP - KERNBASE) / PGSIZE];
+} ref;
+
+// One more page table now maps physical page pa.
+void
+krefinc(void *pa)
+{
+  acquire(&ref.lock);
+  ref.count[PA2IDX(pa)]++;
+  release(&ref.lock);
+}
+
+// How many page tables map physical page pa.
+int
+krefget(void *pa)
+{
+  int n;
+  acquire(&ref.lock);
+  n = ref.count[PA2IDX(pa)];
+  release(&ref.lock);
+  return n;
+}
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&ref.lock, "ref");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -35,8 +66,10 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE){
+    ref.count[PA2IDX(p)] = 1;  // kfree() below drops it to 0
     kfree(p);
+  }
 }
 
 // Free the page of physical memory pointed at by pa,
@@ -50,6 +83,14 @@ kfree(void *pa)
 
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
+
+  acquire(&ref.lock);
+  if(ref.count[PA2IDX(pa)] <= 0)
+    panic("kfree: ref");
+  int left = --ref.count[PA2IDX(pa)];
+  release(&ref.lock);
+  if(left > 0)
+    return;  // still shared by another page table
 
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
@@ -76,7 +117,11 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r){
     memset((char*)r, 5, PGSIZE); // fill with junk
+    acquire(&ref.lock);
+    ref.count[PA2IDX(r)] = 1;    // the caller is the one user
+    release(&ref.lock);
+  }
   return (void*)r;
 }
