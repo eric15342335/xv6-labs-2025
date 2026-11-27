@@ -21,12 +21,20 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} kmem[NCPU];  // one free list and lock per CPU
+
+// Only one CPU steals at a time. Otherwise CPU A could hold a stolen
+// batch in its hands while CPU B finds every list empty: a false "out of memory".
+struct spinlock kmem_steal;
+
+#define STEAL_MAX 64  // pages taken in one steal, so a dry CPU doesn't steal every time
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  for(int i = 0; i < NCPU; i++)
+    initlock(&kmem[i].lock, "kmem");  // all lock names start with "kmem"
+  initlock(&kmem_steal, "kmem_steal");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -56,10 +64,44 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  push_off();  // no timer interrupt -> we stay on this CPU while using its id
+  int id = cpuid();
+  acquire(&kmem[id].lock);
+  r->next = kmem[id].freelist;
+  kmem[id].freelist = r;
+  release(&kmem[id].lock);
+  pop_off();
+}
+
+// Called when our own list is empty: move up to STEAL_MAX pages from
+// another CPU's list to ours, and return one of them (or 0 if none left).
+// Holds at most ONE kmem list lock at a time, so two CPUs stealing
+// from each other can never deadlock.
+static struct run *
+steal(int me)
+{
+  struct run *first = 0, *last = 0;
+
+  acquire(&kmem_steal);
+  for(int i = 1; i < NCPU && first == 0; i++){
+    int other = (me + i) % NCPU;
+    acquire(&kmem[other].lock);
+    first = last = kmem[other].freelist;
+    if(first){
+      for(int n = 1; n < STEAL_MAX && last->next; n++)
+        last = last->next;
+      kmem[other].freelist = last->next;  // other keeps the rest
+    }
+    release(&kmem[other].lock);
+  }
+  if(first){
+    acquire(&kmem[me].lock);
+    last->next = kmem[me].freelist;     // spares go on our list...
+    kmem[me].freelist = first->next;
+    release(&kmem[me].lock);
+  }
+  release(&kmem_steal);
+  return first;                         // ...and we use the first page
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,11 +112,18 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
+  push_off();
+  int id = cpuid();
+
+  acquire(&kmem[id].lock);
+  r = kmem[id].freelist;
   if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+    kmem[id].freelist = r->next;
+  release(&kmem[id].lock);
+
+  if(r == 0)
+    r = steal(id);  // our own lock is NOT held here
+  pop_off();
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk

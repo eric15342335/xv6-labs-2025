@@ -121,31 +121,50 @@ release(struct spinlock *lk)
 }
 
 #ifdef LAB_LOCK
+// The guard spinlock l makes "check the state" and "change the state"
+// one indivisible step. While waiting we drop l and retake it,
+// so the CPU we are waiting for can get l and release the rwlock.
+
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
   acquire(&rwlk->l);
+  // Writer priority: a waiting writer also blocks NEW readers.
+  while(rwlk->writer || rwlk->waiting){
+    release(&rwlk->l);
+    acquire(&rwlk->l);
+  }
+  rwlk->readers++;
+  release(&rwlk->l);
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
+  acquire(&rwlk->l);
+  rwlk->readers--;
   release(&rwlk->l);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
   acquire(&rwlk->l);
+  rwlk->waiting++;          // from now on, new readers must wait
+  while(rwlk->writer || rwlk->readers){
+    release(&rwlk->l);
+    acquire(&rwlk->l);
+  }
+  rwlk->waiting--;
+  rwlk->writer = 1;
+  release(&rwlk->l);
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
+  acquire(&rwlk->l);
+  rwlk->writer = 0;
   release(&rwlk->l);
 }
 
@@ -180,8 +199,10 @@ write_release(struct rwspinlock *rwlk)
 void
 initrwlock(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
   initlock(&rwlk->l, "rwlk");
+  rwlk->readers = 0;
+  rwlk->writer = 0;
+  rwlk->waiting = 0;
 }
 
 // Test rwspinlock implementation.
